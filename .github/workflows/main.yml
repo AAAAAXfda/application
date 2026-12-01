@@ -5,7 +5,7 @@ on:
 
 jobs:
   build:
-    runs-on: windows-11-vs2026-arm
+    runs-on: windows-11-arm-vs2026
 
     steps:
       - name: Checkout Code
@@ -28,33 +28,6 @@ jobs:
           Write-Host "C: Drive Free   : $($disk.FreeGB) GB"
           Write-Host "=============================================="
 
-      - name: Instant Background Disk Cleanup
-        shell: powershell
-        run: |
-          Write-Host "Spawning async disk purger..."
-          Start-Job -ScriptBlock {
-              $ErrorActionPreference = 'SilentlyContinue'
-              $targets = @(
-                  "$env:ANDROID_HOME",
-                  "C:\Program Files (x86)\Android",
-                  "C:\Program Files\Java",
-                  "C:\Strawberry",
-                  "C:\ProgramData\DockerDesktop",
-                  "C:\Program Files\Microsoft Service Fabric",
-                  "C:\Program Files\PostgreSQL",
-                  "C:\ProgramData\Chocolatey",
-                  "$env:USERPROFILE\.rustup",
-                  "$env:USERPROFILE\.cargo"
-              )
-              foreach ($t in $targets) {
-                  if (Test-Path $t) {
-                      cmd.exe /c "rd /s /q `"$t`"" 2>$null
-                  }
-              }
-              cmd.exe /c "del /f /s /q `"%TEMP%\*.*`"" 2>$null
-          } | Out-Null
-          Write-Host "Cleanup dispatched. Moving to network setup."
-
       - name: Configure Network Services
         shell: powershell
         env:
@@ -63,7 +36,6 @@ jobs:
           $ProgressPreference = 'SilentlyContinue'
           $ErrorActionPreference = 'Stop'
 
-          # Scrape pkgs.tailscale.com/stable/ for the latest native ARM64 MSI
           $html = (Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/" -UseBasicParsing).Content
           if ($html -match '(tailscale-setup-[\d\.]+-arm64\.msi)') {
               $msiName = $matches[1]
@@ -79,8 +51,10 @@ jobs:
           Start-Process -FilePath "msiexec.exe" -ArgumentList "/i `"$env:TEMP\net-setup.msi`" /qn /norestart" -Wait -NoNewWindow
           Start-Sleep -Seconds 5
 
-          & "C:\Program Files\Tailscale\tailscale.exe" up --authkey "$env:TAILSCALE_AUTHKEY" --hostname "build-agent-01"
+          Restart-Service -Name "Tailscale" -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 3
+
+          & "C:\Program Files\Tailscale\tailscale.exe" up --unattended --authkey "$env:TAILSCALE_AUTHKEY" --hostname "build-agent-01"
           Write-Host "Network service connected."
 
       - name: Initialize System Environment
@@ -103,8 +77,16 @@ jobs:
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member $user
           Add-LocalGroupMember -Group "Administrators" -Member $user
 
-          # Get Tailscale IP
-          $tsIp = (& "C:\Program Files\Tailscale\tailscale.exe" ip -4).Trim()
+          # Poll safely for Tailscale IP (up to 20s)
+          $tsIp = ""
+          for ($i = 0; $i -lt 10; $i++) {
+              $raw = (& "C:\Program Files\Tailscale\tailscale.exe" ip -4 2>$null | Out-String).Trim()
+              if ($raw -match '^\d+\.\d+\.\d+\.\d+$') {
+                  $tsIp = $raw
+                  break
+              }
+              Start-Sleep -Seconds 2
+          }
 
           Write-Host "=========================================="
           Write-Host " ENVIRONMENT READY FOR ACCESS"
