@@ -1,106 +1,304 @@
+
 name: CI Build and Test Pipeline
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
+    name: Windows 11 ARM64 Build Agent
     runs-on: windows-11-arm
+    timeout-minutes: 350
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: System Diagnostics
+      # ==========================================
+      # ARM64 SYSTEM DIAGNOSTICS
+      # ==========================================
+
+      - name: ARM64 System Diagnostics
         shell: powershell
         run: |
-          Write-Host "================ SYSTEM SPECS ================"
+          $ErrorActionPreference = 'Stop'
+
+          Write-Host "========== ARM64 SYSTEM SPECS =========="
+
           $cpu = Get-CimInstance Win32_Processor
-          $cores = ($cpu | Measure-Object -Property NumberOfCores -Sum).Sum
-          $logical = ($cpu | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
-          $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2)
-          $disk = Get-PSDrive C | Select-Object @{Name="FreeGB";Expression={[math]::Round($_.Free/1GB,2)}}
+          $computer = Get-CimInstance Win32_ComputerSystem
 
-          Write-Host "CPU Model       : $($cpu[0].Name)"
-          Write-Host "Physical Cores  : $cores"
-          Write-Host "Logical Cores   : $logical"
-          Write-Host "Total RAM       : $ram GB"
-          Write-Host "C: Drive Free   : $($disk.FreeGB) GB"
-          Write-Host "=============================================="
+          $cores = ($cpu | Measure-Object NumberOfCores -Sum).Sum
+          $logical = ($cpu | Measure-Object NumberOfLogicalProcessors -Sum).Sum
 
-      - name: Instant Background Disk Cleanup
+          $ram = [math]::Round(
+              $computer.TotalPhysicalMemory / 1GB, 2
+          )
+
+          $disk = Get-PSDrive C
+
+          Write-Host "OS Architecture : $env:PROCESSOR_ARCHITECTURE"
+          Write-Host "OS             : $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
+          Write-Host "CPU Model      : $($cpu[0].Name)"
+          Write-Host "Physical Cores : $cores"
+          Write-Host "Logical Cores  : $logical"
+          Write-Host "Total RAM      : $ram GB"
+          Write-Host "Free Disk      : $([math]::Round($disk.Free/1GB,2)) GB"
+
+          Write-Host "========================================="
+
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64') {
+              throw "This runner is not running ARM64 Windows!"
+          }
+
+      # ==========================================
+      # SAFE TEMPORARY DISK CLEANUP
+      # ==========================================
+
+      - name: Temporary Disk Cleanup
         shell: powershell
         run: |
-          Write-Host "Spawning async disk purger..."
-          Start-Job -ScriptBlock {
-              $ErrorActionPreference = 'SilentlyContinue'
-              $targets = @(
-                  "$env:ANDROID_HOME",
-                  "C:\Program Files (x86)\Android",
-                  "C:\Program Files\Java",
-                  "C:\Strawberry",
-                  "C:\ProgramData\DockerDesktop",
-                  "C:\Program Files\Microsoft Service Fabric",
-                  "C:\Program Files\PostgreSQL",
-                  "C:\ProgramData\Chocolatey",
-                  "$env:USERPROFILE\.rustup",
-                  "$env:USERPROFILE\.cargo"
-              )
-              foreach ($t in $targets) {
-                  if (Test-Path $t) {
-                      cmd.exe /c "rd /s /q `"$t`"" 2>$null
-                  }
-              }
-              cmd.exe /c "del /f /s /q `"%TEMP%\*.*`"" 2>$null
-          } | Out-Null
-          Write-Host "Cleanup dispatched. Moving to network setup."
+          $ErrorActionPreference = 'SilentlyContinue'
 
-      - name: Configure Network Services
+          Write-Host "Cleaning temporary files..."
+
+          Get-ChildItem $env:TEMP -Force |
+              Remove-Item -Recurse -Force
+
+          Write-Host "Temporary cleanup completed."
+
+      # ==========================================
+      # ARM64 TAILSCALE INSTALLATION
+      # ==========================================
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
+          Write-Host "Downloading Tailscale Windows installer..."
+
+          $installer = "$env:TEMP\tailscale-setup.exe"
+
+          Invoke-WebRequest `
+            -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
+            -OutFile $installer
+
+          Write-Host "Installing Tailscale..."
+
+          $process = Start-Process `
+            -FilePath $installer `
+            -ArgumentList "/quiet" `
+            -Wait `
+            -PassThru
+
+          if ($process.ExitCode -ne 0) {
+              throw "Tailscale installation failed: $($process.ExitCode)"
+          }
+
+          $tailscale = "C:\Program Files\Tailscale\tailscale.exe"
+
+          if (!(Test-Path $tailscale)) {
+              throw "Tailscale executable not found."
+          }
+
+          Write-Host "Tailscale installation completed."
+
+          & $tailscale version
+
+      # ==========================================
+      # TAILSCALE NETWORK CONNECTION
+      # ==========================================
+
+      - name: Connect ARM64 Runner to Tailscale
         shell: powershell
         env:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          $ProgressPreference = 'SilentlyContinue'
           $ErrorActionPreference = 'Stop'
 
-          (New-Object System.Net.WebClient).DownloadFile("https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe", "net-setup.exe")
-          Start-Process -FilePath .\net-setup.exe -ArgumentList "/quiet" -Wait -NoNewWindow
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+              throw "TAILSCALE_AUTHKEY secret is missing."
+          }
 
-          & "C:\Program Files\Tailscale\tailscale.exe" up --authkey "$env:TAILSCALE_AUTHKEY" --hostname "build-agent-01"
-          Write-Host "Network service connected."
+          $tailscale = "C:\Program Files\Tailscale\tailscale.exe"
 
-      - name: Initialize System Environment
+          $hostname = "arm64-runner-$env:GITHUB_RUN_ID"
+
+          Write-Host "Connecting ARM64 machine to Tailscale..."
+
+          & $tailscale up `
+            --authkey="$env:TAILSCALE_AUTHKEY" `
+            --hostname="$hostname" `
+            --accept-dns=false
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Tailscale connection failed."
+          }
+
+          $tsIp = (& $tailscale ip -4).Trim()
+
+          if (!$tsIp) {
+              throw "Could not retrieve Tailscale IPv4 address."
+          }
+
+          "TAILSCALE_IP=$tsIp" | Out-File `
+            -FilePath $env:GITHUB_ENV `
+            -Append
+
+          "TAILSCALE_HOSTNAME=$hostname" | Out-File `
+            -FilePath $env:GITHUB_ENV `
+            -Append
+
+          Write-Host "Tailscale connected successfully."
+          Write-Host "Hostname: $hostname"
+          Write-Host "IPv4: $tsIp"
+
+      # ==========================================
+      # WINDOWS RDP CONFIGURATION
+      # ==========================================
+
+      - name: Configure Remote Desktop
+        shell: powershell
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+              throw "RDP_PASSWORD secret is missing."
+          }
+
+          Write-Host "Configuring Remote Desktop..."
+
+          # Enable Remote Desktop
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' `
+            -Value 0
+
+          # Require Network Level Authentication
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' `
+            -Value 1
+
+          # Enable RDP firewall rules
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          # Create dedicated RDP account
+          $username = "RDPUser"
+
+          $securePassword = ConvertTo-SecureString `
+            $env:RDP_PASSWORD `
+            -AsPlainText `
+            -Force
+
+          $existingUser = Get-LocalUser `
+            -Name $username `
+            -ErrorAction SilentlyContinue
+
+          if ($existingUser) {
+              Set-LocalUser `
+                -Name $username `
+                -Password $securePassword
+          }
+          else {
+              New-LocalUser `
+                -Name $username `
+                -Password $securePassword `
+                -Description "Temporary ARM64 Build Agent Access" `
+                -PasswordNeverExpires
+          }
+
+          # Grant RDP access (not administrator access)
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member $username `
+            -ErrorAction SilentlyContinue
+
+          # Optimize desktop animations
+          Set-ItemProperty `
+            -Path 'HKCU:\Control Panel\Desktop\WindowMetrics' `
+            -Name 'MinAnimate' `
+            -Value '0'
+
+          # Ensure Remote Desktop service is running
+          Set-Service -Name TermService -StartupType Manual
+
+          Start-Service -Name TermService
+
+          Write-Host "Remote Desktop configured."
+          Write-Host "NLA enabled."
+          Write-Host "RDP account created: $username"
+
+      # ==========================================
+      # FINAL ARM64 ENVIRONMENT VERIFICATION
+      # ==========================================
+
+      - name: Verify Environment
         shell: powershell
         run: |
-          # Enable Remote Desktop
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
-          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
+          $ErrorActionPreference = 'Stop'
 
-          # Strip GUI bloat and animations to make RDP actually responsive
-          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'UserPreferencesMask' -Value ([byte[]](0x90,0x12,0x03,0x80,0x10,0x00,0x00,0x00))
-          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name 'MinAnimate' -Value '0'
-          Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Name 'VisualFXSetting' -Value 2
+          Write-Host "========== ENVIRONMENT READY =========="
 
-          # Create user
-          $user = "RDPUser"
-          $password = ConvertTo-SecureString "StrongPass123!" -AsPlainText -Force
-          New-LocalUser -Name $user -Password $password -Description "Build Runner Access"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $user
-          Add-LocalGroupMember -Group "Administrators" -Member $user
+          Write-Host "Architecture : ARM64"
+          Write-Host "Hostname     : $env:TAILSCALE_HOSTNAME"
+          Write-Host "Tailscale IP : $env:TAILSCALE_IP"
+          Write-Host "Username     : RDPUser"
+          Write-Host "RDP Port     : 3389"
 
-          # Get Tailscale IP
-          $tsIp = (& "C:\Program Files\Tailscale\tailscale.exe" ip -4).Trim()
+          Write-Host ""
+          Write-Host "Checking Tailscale..."
 
-          Write-Host "=========================================="
-          Write-Host " ENVIRONMENT READY FOR ACCESS"
-          Write-Host " Hostname / IP : $tsIp (or build-agent-01)"
-          Write-Host " Username      : $user"
-          Write-Host " Password      : StrongPass123!"
-          Write-Host "=========================================="
+          & "C:\Program Files\Tailscale\tailscale.exe" status
+
+          Write-Host ""
+          Write-Host "Checking RDP service..."
+
+          Get-Service TermService |
+              Format-Table Name, Status, StartType
+
+          Write-Host ""
+          Write-Host "Checking RDP listener..."
+
+          Get-NetTCPConnection `
+            -LocalPort 3389 `
+            -State Listen `
+            -ErrorAction SilentlyContinue
+
+          Write-Host "======================================="
+
+      # ==========================================
+      # BUILD AGENT LIFETIME
+      # ==========================================
 
       - name: Run Build Tasks
         shell: powershell
         run: |
-          Write-Host "Build workload active. Pipeline standing by."
-          Start-Sleep -Seconds 21600
+          Write-Host "Windows ARM64 build agent is active."
+          Write-Host "Tailscale: $env:TAILSCALE_IP"
+          Write-Host "Waiting for build tasks..."
+
+          Start-Sleep -Seconds 21000
+
+      # ==========================================
+      # CLEANUP
+      # ==========================================
+
+      - name: Disconnect Tailscale
+        if: always()
+        shell: powershell
+        run: |
+          $tailscale = "C:\Program Files\Tailscale\tailscale.exe"
+
+          if (Test-Path $tailscale) {
+              & $tailscale logout
+          }
+
+          Write-Host "Tailscale disconnected."
