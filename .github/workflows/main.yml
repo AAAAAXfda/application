@@ -1,379 +1,175 @@
 
-name: CI Build and Test Pipeline
+name: Windows ARM64 RDP with Tailscale
 
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
   build:
-    name: Windows 11 ARM64 Build Agent
     runs-on: windows-11-arm
     timeout-minutes: 360
 
-    steps:
-      # ==========================================
-      # 1. CHECKOUT
-      # ==========================================
+    env:
+      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
 
-      - name: Checkout Code
+    steps:
+      - name: Checkout
         uses: actions/checkout@v4
 
-      # ==========================================
-      # 2. INSTALL TAILSCALE
-      # ==========================================
-
-      - name: Install Tailscale ARM64
+      - name: Install Tailscale
         shell: powershell
         run: |
-          $ErrorActionPreference = 'Stop'
-          $ProgressPreference = 'SilentlyContinue'
-
           $installer = "$env:TEMP\tailscale-setup.exe"
-          $tailscale = "C:\Program Files\Tailscale\tailscale.exe"
-
-          Write-Host "Downloading Tailscale installer..."
-
           Invoke-WebRequest `
             -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
             -OutFile $installer
 
-          if (!(Test-Path $installer)) {
-              throw "Tailscale installer download failed."
-          }
-
-          Write-Host "Installing Tailscale..."
-
-          $process = Start-Process `
-            -FilePath $installer `
+          Start-Process -FilePath $installer `
             -ArgumentList "/quiet" `
-            -Wait `
-            -PassThru
+            -Wait
 
-          if ($process.ExitCode -ne 0) {
-              throw "Tailscale installer failed: $($process.ExitCode)"
-          }
-
-          if (!(Test-Path $tailscale)) {
-              throw "Tailscale executable not found."
-          }
-
-          Write-Host "Tailscale installed successfully."
-
-          & $tailscale version
-
-      # ==========================================
-      # 3. INITIALIZE TAILSCALE SERVICE
-      # ==========================================
-
-      - name: Initialize Tailscale Service
+      - name: Connect to Tailscale
         shell: powershell
         run: |
-          $ErrorActionPreference = 'Stop'
-
-          Write-Host "Initializing Tailscale daemon..."
-
-          $service = Get-Service -Name Tailscale -ErrorAction Stop
-
-          if ($service.Status -ne 'Running') {
-              Start-Service -Name Tailscale
+          if (-not $env:TAILSCALE_AUTHKEY) {
+            throw "TAILSCALE_AUTHKEY secret is missing."
           }
 
-          $service = Get-Service -Name Tailscale
+          Start-Service -Name Tailscale
+          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
-          $service.WaitForStatus(
-              'Running',
-              [TimeSpan]::FromSeconds(45)
-          )
+          $connected = $false
 
-          Write-Host "Tailscale service is running."
-
-          Start-Sleep -Seconds 5
-
-          Get-Service Tailscale |
-              Format-Table Name, Status, StartType
-
-      # ==========================================
-      # 4. CONNECT TO TAILSCALE
-      # ==========================================
-
-      - name: Connect ARM64 Runner to Tailscale
-        shell: powershell
-        env:
-          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-
-          $tailscale = "C:\Program Files\Tailscale\tailscale.exe"
-          $hostname = "arm64-runner-$env:GITHUB_RUN_ID"
-
-          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
-              throw "TAILSCALE_AUTHKEY secret is missing."
+          for ($i = 0; $i -lt 30; $i++) {
+            & $tailscale status 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              $connected = $true
+              break
+            }
+            Start-Sleep -Seconds 2
           }
 
-          Write-Host "Connecting ARM64 machine to Tailscale..."
-
-          $service = Get-Service Tailscale
-
-          if ($service.Status -ne 'Running') {
-              Start-Service Tailscale
-
-              $service.WaitForStatus(
-                  'Running',
-                  [TimeSpan]::FromSeconds(30)
-              )
+          if (-not $connected) {
+            throw "Tailscale service did not start."
           }
 
-          # Authenticate
           & $tailscale up `
-              "--authkey=$env:TAILSCALE_AUTHKEY" `
-              "--hostname=$hostname" `
-              "--accept-dns=false" `
-              "--unattended"
+            --authkey="$env:TAILSCALE_AUTHKEY" `
+            --unattended `
+            --accept-dns=false
 
-          $upExitCode = $LASTEXITCODE
-
-          if ($upExitCode -ne 0) {
-              Write-Host "Tailscale authentication failed."
-              & $tailscale status
-              throw "Tailscale up failed: exit code $upExitCode"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
           }
 
-          Write-Host "Authentication successful."
-          Write-Host "Waiting for Tailscale IPv4..."
-
-          # Wait up to 120 seconds
-          $tsIp = $null
-
-          for ($i = 1; $i -le 24; $i++) {
-
-              $output = & $tailscale ip -4 2>&1
-              $ipExitCode = $LASTEXITCODE
-
-              if ($ipExitCode -eq 0 -and $output) {
-
-                  $candidate = "$output".Trim()
-
-                  if ($candidate -match '^100\.\d{1,3}\.\d{1,3}\.\d{1,3}$') {
-                      $tsIp = $candidate
-                      break
-                  }
-              }
-
-              Write-Host "Waiting for IP... ($i/24)"
-              Start-Sleep -Seconds 5
+          $ip = $null
+          for ($i = 0; $i -lt 30; $i++) {
+            $ip = & $tailscale ip -4 2>$null
+            if ($ip) { break }
+            Start-Sleep -Seconds 2
           }
 
-          if ([string]::IsNullOrWhiteSpace($tsIp)) {
-
-              Write-Host "========== TAILSCALE DIAGNOSTICS =========="
-
-              & $tailscale status
-              & $tailscale netcheck
-
-              Get-Service Tailscale |
-                  Format-List Name, Status, StartType
-
-              throw "Tailscale failed to obtain an IPv4 address."
+          if (-not $ip) {
+            throw "Could not obtain Tailscale IP."
           }
 
-          "TAILSCALE_IP=$tsIp" |
-              Out-File $env:GITHUB_ENV -Append
-
-          "TAILSCALE_HOSTNAME=$hostname" |
-              Out-File $env:GITHUB_ENV -Append
-
-          Write-Host "=========================================="
-          Write-Host "TAILSCALE CONNECTED"
-          Write-Host "Hostname : $hostname"
-          Write-Host "IPv4     : $tsIp"
-          Write-Host "=========================================="
-
-      # ==========================================
-      # 5. CONFIGURE REMOTE DESKTOP
-      # ==========================================
+          Write-Host "Tailscale IP: $ip"
 
       - name: Configure Windows RDP
         shell: powershell
-        env:
-          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          $ErrorActionPreference = 'Stop'
+          $ErrorActionPreference = "Stop"
 
-          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-              throw "RDP_PASSWORD secret is missing."
-          }
+          # Generate a random password for this run.
+          $chars = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*"
+          $bytes = New-Object byte[] 28
+          $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+          $rng.GetBytes($bytes)
 
-          Write-Host "Configuring Windows Remote Desktop..."
+          $password = -join ($bytes | ForEach-Object {
+            $chars[[int]($_ % $chars.Length)]
+          })
 
-          # Enable Remote Desktop
-          Set-ItemProperty `
-              -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-              -Name 'fDenyTSConnections' `
-              -Value 0
+          $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
 
-          # Enable Network Level Authentication
-          Set-ItemProperty `
-              -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-              -Name 'UserAuthentication' `
-              -Value 1
+          $user = "RDPUser"
 
-          # Disable default unrestricted RDP firewall rules
-          Get-NetFirewallRule -DisplayGroup "Remote Desktop" `
-              -ErrorAction SilentlyContinue |
-              Disable-NetFirewallRule
-
-          # Allow RDP only from Tailscale addresses
-          New-NetFirewallRule `
-              -DisplayName "RDP - Tailscale Only" `
-              -Direction Inbound `
-              -Protocol TCP `
-              -LocalPort 3389 `
-              -RemoteAddress "100.64.0.0/10" `
-              -Action Allow `
-              -Profile Any
-
-          # Create RDP account
-          $username = "RDPUser"
-
-          $securePassword = ConvertTo-SecureString `
-              $env:RDP_PASSWORD `
-              -AsPlainText `
-              -Force
-
-          $existingUser = Get-LocalUser `
-              -Name $username `
-              -ErrorAction SilentlyContinue
-
-          if ($existingUser) {
-
-              Set-LocalUser `
-                  -Name $username `
-                  -Password $securePassword
-
+          if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name $user -Password $securePassword
           } else {
-
-              New-LocalUser `
-                  -Name $username `
-                  -Password $securePassword `
-                  -Description "ARM64 Build Agent RDP Access" `
-                  -PasswordNeverExpires
+            New-LocalUser -Name $user `
+              -Password $securePassword `
+              -PasswordNeverExpires
           }
-
-          # Add account to Remote Desktop Users
-          $rdpGroup = Get-LocalGroup -SID 'S-1-5-32-555'
 
           Add-LocalGroupMember `
-              -Group $rdpGroup.Name `
-              -Member $username `
-              -ErrorAction SilentlyContinue
+            -Group "Remote Desktop Users" `
+            -Member $user `
+            -ErrorAction SilentlyContinue
 
-          # Start RDP service
-          Set-Service `
-              -Name TermService `
-              -StartupType Manual
+          # Enable Remote Desktop.
+          Set-ItemProperty `
+            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
+            -Name "fDenyTSConnections" `
+            -Value 0
 
-          Start-Service TermService
+          # Require Network Level Authentication.
+          Set-ItemProperty `
+            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
+            -Name "UserAuthentication" `
+            -Value 1
 
+          # Enable the RDP service.
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
+
+          # Restrict RDP firewall access to Tailscale addresses.
+          Get-NetFirewallRule -DisplayGroup "Remote Desktop" |
+            Disable-NetFirewallRule
+
+          New-NetFirewallRule `
+            -DisplayName "RDP over Tailscale only" `
+            -Direction Inbound `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress "100.64.0.0/10" `
+            -Action Allow
+
+          # Display the connection details.
+          Write-Host ""
+          Write-Host "========== RDP CONNECTION =========="
+          Write-Host "Username: $user"
+          Write-Host "Password: $password"
+          Write-Host "===================================="
+          Write-Host ""
+
+      - name: Verify RDP
+        shell: powershell
+        run: |
           Start-Sleep -Seconds 5
 
-          Write-Host "Remote Desktop configured."
-          Write-Host "Account: $username"
-          Write-Host "Port: 3389"
-          Write-Host "Firewall restricted to Tailscale."
+          $listener = Get-NetTCPConnection `
+            -LocalPort 3389 `
+            -State Listen `
+            -ErrorAction SilentlyContinue
 
-      # ==========================================
-      # 6. VERIFY ENVIRONMENT
-      # ==========================================
-
-      - name: Verify Remote Desktop and Tailscale
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-
-          $tailscale = "C:\Program Files\Tailscale\tailscale.exe"
-
-          Write-Host "========== FINAL VERIFICATION =========="
-
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          Write-Host "Hostname: $env:TAILSCALE_HOSTNAME"
-
-          Write-Host ""
-          Write-Host "Tailscale status:"
-
-          & $tailscale status
-
-          Write-Host ""
-          Write-Host "Remote Desktop service:"
-
-          Get-Service TermService |
-              Format-Table Name, Status, StartType
-
-          Write-Host ""
-          Write-Host "Waiting for RDP listener..."
-
-          $rdpReady = $false
-
-          for ($i = 1; $i -le 15; $i++) {
-
-              $listener = Get-NetTCPConnection `
-                  -LocalPort 3389 `
-                  -State Listen `
-                  -ErrorAction SilentlyContinue
-
-              if ($listener) {
-                  $rdpReady = $true
-                  break
-              }
-
-              Start-Sleep -Seconds 2
+          if (-not $listener) {
+            throw "RDP is not listening on port 3389."
           }
 
-          if (!$rdpReady) {
-              throw "RDP listener did not start. Check Windows edition and TermService."
-          }
+          Write-Host "RDP is listening on port 3389."
 
-          Write-Host "RDP listener is active."
-
-          Write-Host "========================================"
-          Write-Host " ARM64 BUILD AGENT READY"
-          Write-Host "========================================"
-          Write-Host "IP       : $env:TAILSCALE_IP"
-          Write-Host "Hostname : $env:TAILSCALE_HOSTNAME"
-          Write-Host "Username : RDPUser"
-          Write-Host "Port     : 3389"
-          Write-Host "========================================"
-
-      # ==========================================
-      # 7. BUILD AGENT LIFETIME
-      # ==========================================
-
-      - name: Run Build Tasks
+      - name: Keep runner alive
         shell: powershell
         run: |
-          Write-Host "Windows ARM64 build agent is active."
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          Write-Host "Waiting for build tasks..."
-
+          Write-Host "Runner is ready. Connect using its Tailscale IP."
           Start-Sleep -Seconds 21000
-
-      # ==========================================
-      # 8. CLEANUP
-      # ==========================================
 
       - name: Disconnect Tailscale
         if: always()
         shell: powershell
         run: |
-          $tailscale = "C:\Program Files\Tailscale\tailscale.exe"
-
+          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
           if (Test-Path $tailscale) {
-
-              Write-Host "Disconnecting Tailscale..."
-
-              & $tailscale logout
-
-              Write-Host "Tailscale logout completed."
+            & $tailscale logout
           }
