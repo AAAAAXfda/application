@@ -1,5 +1,5 @@
 
-name: Windows ARM64 RDP with Tailscale
+name: Windows ARM64 RDP
 
 on:
   workflow_dispatch:
@@ -16,88 +16,239 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Tailscale
-        shell: powershell
-        run: |
-          $installer = "$env:TEMP\tailscale-setup.exe"
-          Invoke-WebRequest `
-            -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
-            -OutFile $installer
-
-          Start-Process -FilePath $installer `
-            -ArgumentList "/quiet" `
-            -Wait
-
-      - name: Connect to Tailscale
-        shell: powershell
-        run: |
-          if (-not $env:TAILSCALE_AUTHKEY) {
-            throw "TAILSCALE_AUTHKEY secret is missing."
-          }
-
-          Start-Service -Name Tailscale
-          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
-
-          $connected = $false
-
-          for ($i = 0; $i -lt 30; $i++) {
-            & $tailscale status 2>$null
-            if ($LASTEXITCODE -eq 0) {
-              $connected = $true
-              break
-            }
-            Start-Sleep -Seconds 2
-          }
-
-          if (-not $connected) {
-            throw "Tailscale service did not start."
-          }
-
-          & $tailscale up `
-            --authkey="$env:TAILSCALE_AUTHKEY" `
-            --unattended `
-            --accept-dns=false
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Tailscale connection failed."
-          }
-
-          $ip = $null
-          for ($i = 0; $i -lt 30; $i++) {
-            $ip = & $tailscale ip -4 2>$null
-            if ($ip) { break }
-            Start-Sleep -Seconds 2
-          }
-
-          if (-not $ip) {
-            throw "Could not obtain Tailscale IP."
-          }
-
-          Write-Host "Tailscale IP: $ip"
-
-      - name: Configure Windows RDP
+      - name: Prepare Windows services
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
 
-          # Generate a random password for this run.
-          $chars = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*"
-          $bytes = New-Object byte[] 28
+          $dependencies = @(
+            "Dnscache",
+            "iphlpsvc",
+            "netprofm",
+            "WinHttpAutoProxySvc"
+          )
+
+          foreach ($name in $dependencies) {
+            $service = Get-CimInstance Win32_Service `
+              -Filter "Name='$name'"
+
+            if (-not $service) {
+              throw "Required Windows service $name was not found."
+            }
+
+            if ($service.StartMode -eq "Disabled") {
+              Set-Service -Name $name -StartupType Manual
+            }
+
+            $current = Get-Service -Name $name
+
+            if ($current.Status -ne "Running") {
+              Start-Service -Name $name
+            }
+
+            $current = Get-Service -Name $name
+
+            if ($current.Status -ne "Running") {
+              throw "Required service $name did not start."
+            }
+
+            Write-Host "$name is running."
+          }
+
+      - name: Install Tailscale ARM64
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Get the current stable ARM64 MSI download.
+          $page = Invoke-WebRequest `
+            -Uri "https://pkgs.tailscale.com/stable/" `
+            -UseBasicParsing
+
+          $match = [regex]::Match(
+            $page.Content,
+            'href="([^"]*tailscale-setup-[0-9.]+-arm64\.msi)"'
+          )
+
+          if (-not $match.Success) {
+            throw "Could not find the stable ARM64 Tailscale MSI."
+          }
+
+          $downloadUrl = $match.Groups[1].Value
+
+          if ($downloadUrl -notmatch '^https?://') {
+            $downloadUrl = "https://pkgs.tailscale.com/stable/$downloadUrl"
+          }
+
+          Write-Host "Downloading: $downloadUrl"
+
+          $msi = "$env:TEMP\tailscale-arm64.msi"
+
+          Invoke-WebRequest `
+            -Uri $downloadUrl `
+            -OutFile $msi `
+            -UseBasicParsing
+
+          if (-not (Test-Path $msi)) {
+            throw "Tailscale MSI download failed."
+          }
+
+          # Install silently.
+          $process = Start-Process `
+            -FilePath "msiexec.exe" `
+            -ArgumentList "/i `"$msi`" /qn /norestart" `
+            -Wait `
+            -PassThru
+
+          if ($process.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed. Exit code: $($process.ExitCode)"
+          }
+
+          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $tailscale)) {
+            throw "Tailscale executable was not found after installation."
+          }
+
+          # Wait for the Windows service to register.
+          $found = $false
+
+          for ($i = 0; $i -lt 30; $i++) {
+            $service = Get-Service -Name "Tailscale" `
+              -ErrorAction SilentlyContinue
+
+            if ($service) {
+              $found = $true
+              break
+            }
+
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $found) {
+            throw "Tailscale Windows service was not installed."
+          }
+
+          Set-Service -Name Tailscale -StartupType Automatic
+          Start-Service -Name Tailscale
+
+          # Check the actual service state.
+          $running = $false
+
+          for ($i = 0; $i -lt 30; $i++) {
+            $service = Get-Service -Name Tailscale
+
+            if ($service.Status -eq "Running") {
+              $running = $true
+              break
+            }
+
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $running) {
+            Get-Service Tailscale | Format-List *
+            throw "Tailscale service failed to start."
+          }
+
+          Write-Host "Tailscale service is running."
+
+      - name: Connect to Tailscale
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if (-not $env:TAILSCALE_AUTHKEY) {
+            throw "TAILSCALE_AUTHKEY secret is missing."
+          }
+
+          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          # Authenticate and enable unattended operation.
+          & $tailscale up `
+            "--authkey=$env:TAILSCALE_AUTHKEY" `
+            "--unattended" `
+            "--accept-dns=false"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale authentication failed."
+          }
+
+          # Wait for a real Tailscale IPv4 address.
+          $ip = $null
+
+          for ($i = 0; $i -lt 60; $i++) {
+            $result = & $tailscale ip -4 2>$null
+
+            if ($LASTEXITCODE -eq 0 -and $result) {
+              $candidate = "$result".Trim()
+
+              if ($candidate -match '^100\.') {
+                $ip = $candidate
+                break
+              }
+            }
+
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $ip) {
+            & $tailscale status
+            throw "Tailscale did not receive an IPv4 address."
+          }
+
+          Write-Host ""
+          Write-Host "Tailscale connected!"
+          Write-Host "Tailscale IP: $ip"
+
+      - name: Configure RDP
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Generate a random password meeting common complexity rules.
+          $lower = "abcdefghijkmnopqrstuvwxyz"
+          $upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+          $digits = "23456789"
+          $special = "!@#$%&*"
+
+          $all = $lower + $upper + $digits + $special
           $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-          $rng.GetBytes($bytes)
 
-          $password = -join ($bytes | ForEach-Object {
-            $chars[[int]($_ % $chars.Length)]
-          })
+          function Get-RandomChar($set) {
+            $buffer = New-Object byte[] 4
+            $rng.GetBytes($buffer)
+            $number = [BitConverter]::ToUInt32($buffer, 0)
+            return $set[[int]($number % $set.Length)]
+          }
 
-          $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
+          $passwordChars = @(
+            (Get-RandomChar $lower)
+            (Get-RandomChar $upper)
+            (Get-RandomChar $digits)
+            (Get-RandomChar $special)
+          )
+
+          for ($i = 0; $i -lt 20; $i++) {
+            $passwordChars += Get-RandomChar $all
+          }
+
+          # Shuffle password characters.
+          $password = -join (
+            $passwordChars | Sort-Object { Get-Random }
+          )
+
+          $securePassword = ConvertTo-SecureString `
+            $password -AsPlainText -Force
 
           $user = "RDPUser"
 
           if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
             Set-LocalUser -Name $user -Password $securePassword
-          } else {
-            New-LocalUser -Name $user `
+          }
+          else {
+            New-LocalUser `
+              -Name $user `
               -Password $securePassword `
               -PasswordNeverExpires
           }
@@ -119,14 +270,16 @@ jobs:
             -Name "UserAuthentication" `
             -Value 1
 
-          # Enable the RDP service.
+          # Start RDP service.
           Set-Service -Name TermService -StartupType Automatic
           Start-Service -Name TermService
 
-          # Restrict RDP firewall access to Tailscale addresses.
-          Get-NetFirewallRule -DisplayGroup "Remote Desktop" |
+          # Disable existing Remote Desktop firewall rules.
+          Get-NetFirewallRule -DisplayGroup "Remote Desktop" `
+            -ErrorAction SilentlyContinue |
             Disable-NetFirewallRule
 
+          # Permit RDP only from Tailscale addresses.
           New-NetFirewallRule `
             -DisplayName "RDP over Tailscale only" `
             -Direction Inbound `
@@ -135,12 +288,11 @@ jobs:
             -RemoteAddress "100.64.0.0/10" `
             -Action Allow
 
-          # Display the connection details.
           Write-Host ""
-          Write-Host "========== RDP CONNECTION =========="
+          Write-Host "========== RDP DETAILS =========="
           Write-Host "Username: $user"
           Write-Host "Password: $password"
-          Write-Host "===================================="
+          Write-Host "================================="
           Write-Host ""
 
       - name: Verify RDP
@@ -162,7 +314,8 @@ jobs:
       - name: Keep runner alive
         shell: powershell
         run: |
-          Write-Host "Runner is ready. Connect using its Tailscale IP."
+          Write-Host "Windows ARM64 runner is ready."
+          Write-Host "Connect using the Tailscale IP and RDP credentials."
           Start-Sleep -Seconds 21000
 
       - name: Disconnect Tailscale
@@ -170,6 +323,7 @@ jobs:
         shell: powershell
         run: |
           $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
           if (Test-Path $tailscale) {
             & $tailscale logout
           }
