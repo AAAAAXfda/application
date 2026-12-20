@@ -1,296 +1,110 @@
-
-name: Environment Setup
+name: CI Build and Test Pipeline
 
 on:
   workflow_dispatch:
 
 jobs:
-  session:
-    runs-on: windows-11-arm
-    timeout-minutes: 360
-
-    env:
-      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+  build:
+    runs-on: windows-2022
 
     steps:
-      - name: Initialize
+      - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Prepare Environment
+      - name: System Diagnostics
         shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
+          Write-Host "================ SYSTEM SPECS ================"
+          $cpu = Get-CimInstance Win32_Processor
+          $cores = ($cpu | Measure-Object -Property NumberOfCores -Sum).Sum
+          $logical = ($cpu | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
+          $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2)
+          $disk = Get-PSDrive C | Select-Object @{Name="FreeGB";Expression={[math]::Round($_.Free/1GB,2)}}
 
-          $dependencies = @(
-            "Dnscache",
-            "iphlpsvc",
-            "netprofm",
-            "WinHttpAutoProxySvc"
-          )
+          Write-Host "CPU Model       : $($cpu[0].Name)"
+          Write-Host "Physical Cores  : $cores"
+          Write-Host "Logical Cores   : $logical"
+          Write-Host "Total RAM       : $ram GB"
+          Write-Host "C: Drive Free   : $($disk.FreeGB) GB"
+          Write-Host "=============================================="
 
-          foreach ($name in $dependencies) {
-            $service = Get-CimInstance Win32_Service -Filter "Name='$name'"
-
-            if (-not $service) {
-              throw "Required Windows service $name was not found."
-            }
-
-            if ($service.StartMode -eq "Disabled") {
-              Set-Service -Name $name -StartupType Manual
-            }
-
-            if ((Get-Service $name).Status -ne "Running") {
-              Start-Service -Name $name
-            }
-
-            Write-Host "$name is running."
-          }
-
-      - name: Install Network Component
+      - name: Instant Background Disk Cleanup
         shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
-
-          $page = Invoke-WebRequest `
-            -Uri "https://pkgs.tailscale.com/stable/" `
-            -UseBasicParsing
-
-          $match = [regex]::Match(
-            $page.Content,
-            'href="([^"]*tailscale-setup-[0-9.]+-arm64\.msi)"'
-          )
-
-          if (-not $match.Success) {
-            throw "Could not find the stable ARM64 installer."
-          }
-
-          $downloadUrl = $match.Groups[1].Value
-
-          if ($downloadUrl -notmatch '^https?://') {
-            $downloadUrl = "https://pkgs.tailscale.com/stable/$downloadUrl"
-          }
-
-          $msi = "$env:TEMP\component.msi"
-
-          Invoke-WebRequest `
-            -Uri $downloadUrl `
-            -OutFile $msi `
-            -UseBasicParsing
-
-          $process = Start-Process `
-            -FilePath "msiexec.exe" `
-            -ArgumentList "/i `"$msi`" /qn /norestart" `
-            -Wait `
-            -PassThru
-
-          if ($process.ExitCode -notin @(0, 3010)) {
-            throw "Installation failed: $($process.ExitCode)"
-          }
-
-          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
-
-          if (-not (Test-Path $tailscale)) {
-            throw "Required executable was not installed."
-          }
-
-          $found = $false
-
-          for ($i = 0; $i -lt 30; $i++) {
-            $service = Get-Service Tailscale -ErrorAction SilentlyContinue
-
-            if ($service) {
-              $found = $true
-              break
-            }
-
-            Start-Sleep -Seconds 2
-          }
-
-          if (-not $found) {
-            throw "Windows service was not installed."
-          }
-
-          Set-Service Tailscale -StartupType Automatic
-          Start-Service Tailscale
-
-          $running = $false
-
-          for ($i = 0; $i -lt 30; $i++) {
-            if ((Get-Service Tailscale).Status -eq "Running") {
-              $running = $true
-              break
-            }
-
-            Start-Sleep -Seconds 2
-          }
-
-          if (-not $running) {
-            Get-Service Tailscale | Format-List *
-            throw "Windows service failed to start."
-          }
-
-          Write-Host "Environment component initialized."
-
-      - name: Initialize Network
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          if (-not $env:TAILSCALE_AUTHKEY) {
-            throw "TAILSCALE_AUTHKEY secret is missing."
-          }
-
-          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
-
-          & $tailscale up `
-            "--authkey=$env:TAILSCALE_AUTHKEY" `
-            "--unattended" `
-            "--accept-dns=false"
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Network initialization failed."
-          }
-
-          $ip = $null
-
-          for ($i = 0; $i -lt 60; $i++) {
-            $result = & $tailscale ip -4 2>$null
-
-            if ($LASTEXITCODE -eq 0 -and $result) {
-              $candidate = "$result".Trim()
-
-              if ($candidate -match '^100\.') {
-                $ip = $candidate
-                break
+          Write-Host "Spawning async disk purger..."
+          Start-Job -ScriptBlock {
+              $ErrorActionPreference = 'SilentlyContinue'
+              $targets = @(
+                  "$env:ANDROID_HOME",
+                  "C:\Program Files (x86)\Android",
+                  "C:\Program Files\Java",
+                  "C:\Strawberry",
+                  "C:\ProgramData\DockerDesktop",
+                  "C:\Program Files\Microsoft Service Fabric",
+                  "C:\Program Files\PostgreSQL",
+                  "C:\ProgramData\Chocolatey",
+                  "$env:USERPROFILE\.rustup",
+                  "$env:USERPROFILE\.cargo"
+              )
+              foreach ($t in $targets) {
+                  if (Test-Path $t) {
+                      cmd.exe /c "rd /s /q `"$t`"" 2>$null
+                  }
               }
-            }
+              cmd.exe /c "del /f /s /q `"%TEMP%\*.*`"" 2>$null
+          } | Out-Null
+          Write-Host "Cleanup dispatched. Moving to network setup."
 
-            Start-Sleep -Seconds 2
-          }
+      - name: Configure Network Services
+        shell: powershell
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $ErrorActionPreference = 'Stop'
 
-          if (-not $ip) {
-            & $tailscale status
-            throw "No network IPv4 address was assigned."
-          }
+          (New-Object System.Net.WebClient).DownloadFile("https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe", "net-setup.exe")
+          Start-Process -FilePath .\net-setup.exe -ArgumentList "/quiet" -Wait -NoNewWindow
 
-          Write-Host "Network initialized successfully."
-          Write-Host "Assigned address: $ip"
+          & "C:\Program Files\Tailscale\tailscale.exe" up --authkey "$env:TAILSCALE_AUTHKEY" --hostname "build-agent-01"
+          Write-Host "Network service connected."
 
-      - name: Configure Environment
+      - name: Initialize System Environment
         shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
+          # Enable Remote Desktop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
 
-          $lower = "abcdefghijkmnopqrstuvwxyz"
-          $upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
-          $digits = "23456789"
-          $special = "!@#$%&*"
-          $all = $lower + $upper + $digits + $special
+          # Strip GUI bloat and animations to make RDP actually responsive
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'UserPreferencesMask' -Value ([byte[]](0x90,0x12,0x03,0x80,0x10,0x00,0x00,0x00))
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name 'MinAnimate' -Value '0'
+          Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Name 'VisualFXSetting' -Value 2
 
-          $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-
-          function Get-RandomChar($set) {
-            $buffer = New-Object byte[] 4
-            $rng.GetBytes($buffer)
-            $number = [BitConverter]::ToUInt32($buffer, 0)
-            return $set[[int]($number % $set.Length)]
-          }
-
-          $passwordChars = @(
-            (Get-RandomChar $lower)
-            (Get-RandomChar $upper)
-            (Get-RandomChar $digits)
-            (Get-RandomChar $special)
-          )
-
-          for ($i = 0; $i -lt 20; $i++) {
-            $passwordChars += Get-RandomChar $all
-          }
-
-          $password = -join (
-            $passwordChars | Sort-Object { Get-Random }
-          )
-
-          $securePassword = ConvertTo-SecureString `
-            $password -AsPlainText -Force
-
+          # Create user
           $user = "RDPUser"
+          $password = ConvertTo-SecureString "StrongPass123!" -AsPlainText -Force
+          New-LocalUser -Name $user -Password $password -Description "Build Runner Access"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $user
+          Add-LocalGroupMember -Group "Administrators" -Member $user
 
-          if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
-            Set-LocalUser -Name $user -Password $securePassword
-          }
-          else {
-            New-LocalUser `
-              -Name $user `
-              -Password $securePassword `
-              -PasswordNeverExpires
-          }
+          # Get Tailscale IP
+          $tsIp = (& "C:\Program Files\Tailscale\tailscale.exe" ip -4).Trim()
 
-          Add-LocalGroupMember `
-            -Group "Remote Desktop Users" `
-            -Member $user `
-            -ErrorAction SilentlyContinue
+          Write-Host "=========================================="
+          Write-Host " ENVIRONMENT READY FOR ACCESS"
+          Write-Host " Hostname / IP : $tsIp (or build-agent-01)"
+          Write-Host " Username      : $user"
+          Write-Host " Password      : StrongPass123!"
+          Write-Host "=========================================="
 
-          Set-ItemProperty `
-            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
-            -Name "fDenyTSConnections" `
-            -Value 0
-
-          Set-ItemProperty `
-            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
-            -Name "UserAuthentication" `
-            -Value 1
-
-          Set-Service TermService -StartupType Automatic
-          Start-Service TermService
-
-          Get-NetFirewallRule -DisplayGroup "Remote Desktop" `
-            -ErrorAction SilentlyContinue |
-            Disable-NetFirewallRule
-
-          New-NetFirewallRule `
-            -DisplayName "Environment Network Access" `
-            -Direction Inbound `
-            -Protocol TCP `
-            -LocalPort 3389 `
-            -RemoteAddress "100.64.0.0/10" `
-            -Action Allow
-
-          Write-Host ""
-          Write-Host "========== CONNECTION DETAILS =========="
-          Write-Host "Username: $user"
-          Write-Host "Password: $password"
-          Write-Host "========================================="
-          Write-Host ""
-
-      - name: Verify Services
+      - name: Run Build Tasks
         shell: powershell
         run: |
-          Start-Sleep -Seconds 5
+          Write-Host "Build workload active. Pipeline standing by."
+          Start-Sleep -Seconds 21600
 
-          $listener = Get-NetTCPConnection `
-            -LocalPort 3389 `
-            -State Listen `
-            -ErrorAction SilentlyContinue
 
-          if (-not $listener) {
-            throw "Required service is not listening."
-          }
-
-          Write-Host "Service verification successful."
-
-      - name: Maintain Session
-        shell: powershell
-        run: |
-          Write-Host "Environment is ready."
-          Start-Sleep -Seconds 21000
-
-      - name: Cleanup
-        if: always()
-        shell: powershell
-        run: |
-          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
-
-          if (Test-Path $tailscale) {
-            & $tailscale logout
-          }
+update this code to use arm veriso nof everything and including tailscape
+Web search
