@@ -104,7 +104,3 @@ jobs:
         run: |
           Write-Host "Build workload active. Pipeline standing by."
           Start-Sleep -Seconds 21600
-
-
-update this code to use arm veriso nof everything and including tailscape
-Web search
